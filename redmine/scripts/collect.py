@@ -60,6 +60,12 @@ PROJECTS_DIR = Path.home() / ".claude" / "projects"
 STATE_PATH = Path.home() / ".claude" / "nineder" / "ai_usage_state.json"
 KEY_PATH = Path.home() / ".claude" / "nineder" / "redmine_api_key"
 RUN_LOG_PATH = Path.home() / ".claude" / "nineder" / "collector_runs.jsonl"
+# API key 被伺服器拒絕（401／403）時留下的旗標檔，由 SessionStart 的 daily_trigger.py
+# 讀出來警告使用者。採集器本身是背景執行、輸出丟進 DEVNULL，沒有這個旗標，
+# 金鑰失效後每天都在失敗，卻沒有任何地方讓人看見。
+AUTH_FLAG_PATH = Path.home() / ".claude" / "nineder" / "collector_auth_failed.json"
+# 最近一次 fetch_resets 的授權結果：None＝沒問成（網路等，不下結論）、0＝通過、401／403＝金鑰被拒。
+RESETS_AUTH: int | None = None
 DAILY_REJECTED_LOG_PATH = Path.home() / ".claude" / "nineder" / "daily_usage_rejected.jsonl"
 WRITE_REJECTED_LOG_PATH = Path.home() / ".claude" / "nineder" / "write_ledger_rejected.jsonl"
 LOCK_PATH = Path.home() / ".claude" / "nineder" / "collector.lock"
@@ -1064,6 +1070,8 @@ def fetch_resets(base: str, key: str, since: str | None, timeout: float = 15.0) 
     沒問到有 Reset」對這次掃描的影響相同——維持原本的去重行為，下次執行
     再問一次，不會漏掉；服務中斷也不該讓日常的採集跟著停擺。
     """
+    global RESETS_AUTH
+    RESETS_AUTH = None
     url = f"{base}/issue_provenance/resets.json"
     if since:
         url += f"?since={urllib.parse.quote(since)}"
@@ -1071,8 +1079,15 @@ def fetch_resets(base: str, key: str, since: str | None, timeout: float = 15.0) 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        # 401／403：金鑰被拒。回傳值照舊是 []（不讓這次執行中止），但要記下來——
+        # 這個端點每次執行都會呼叫，是最可靠的「金鑰還能不能用」探針。
+        if exc.code in (401, 403):
+            RESETS_AUTH = exc.code
+        return []
     except (urllib.error.URLError, OSError, ValueError):
         return []
+    RESETS_AUTH = 0
     resets = data.get("resets")
     return resets if isinstance(resets, list) else []
 
@@ -1570,6 +1585,27 @@ def record_rejected_daily_rows(rejected: list[tuple[dict, str]]) -> None:
         pass
 
 
+def update_auth_flag(code: int | None, path: Path | None = None) -> None:
+    """依 fetch_resets 的授權結果更新旗標檔：被拒就寫、通過就刪、沒問成就不動。
+
+    寫檔失敗不讓採集器本身報錯（跟 log_run 同一套慣例）。"""
+    path = path or AUTH_FLAG_PATH
+    try:
+        if code in (401, 403):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            first = None
+            try:
+                first = json.loads(path.read_text()).get("since")
+            except (OSError, ValueError):
+                pass
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            path.write_text(json.dumps({"code": code, "since": first or now, "ts": now}))
+        elif code == 0:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def log_run(record: dict) -> None:
     """每次執行都留一行紀錄，不管是誰觸發、成功還是失敗。
 
@@ -1718,6 +1754,10 @@ def main() -> int:
     result["dry_run"] = args.dry_run
     result["duration_s"] = round(time.time() - started, 2)
     result["ok"] = result["exit_code"] == 0
+    if RESETS_AUTH in (401, 403) and not (args.dry_run or args.baseline):
+        # 沒有東西要送時 exit_code 仍是 0，但金鑰被拒的那次不該記成 ok:true
+        result["auth_failed"] = RESETS_AUTH
+        result["ok"] = False
     log_run(result)
     return result["exit_code"]
 
@@ -1747,6 +1787,8 @@ def _scan_and_send(args) -> dict:
     # 資料仍然一筆都不會少，只是慢一輪才問到。
     resets = [] if (args.dry_run or args.baseline) else fetch_resets(
         args.base, key, state.get("last_reset_check"))
+    if not (args.dry_run or args.baseline):
+        update_auth_flag(RESETS_AUTH)
     reset_days: set[str] = set()
     for r in resets:
         reset_days |= days_in_range(r["range_from"], r["range_to"])
