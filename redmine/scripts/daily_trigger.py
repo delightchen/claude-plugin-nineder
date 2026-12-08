@@ -13,6 +13,8 @@ collect.py 自己的執行紀錄（collector_runs.jsonl），這裡只負責啟�
 永遠不擋下 session 開始（fail-open：任何例外都吞掉，exit 0）。
 """
 
+from __future__ import annotations
+
 import datetime
 import json
 import os
@@ -56,11 +58,35 @@ def debug_log(record: dict) -> None:
         pass
 
 
+AUTH_FLAG_PATH = os.path.expanduser("~/.claude/nineder/collector_auth_failed.json")
+
+
+def auth_warning() -> str | None:
+    """collect.py 上一次執行被伺服器拒絕金鑰（401／403）時會留下旗標檔；有的話回一行警告。
+
+    採集器是背景執行、輸出丟進 DEVNULL，金鑰失效後每天都在失敗卻沒人看得到，
+    所以由這支每次開 session 都會跑的 hook 把它說出來。每次都印（不只每天第一次），
+    直到金鑰修好、採集器下次成功查詢後旗標被刪掉為止。"""
+    try:
+        with open(AUTH_FLAG_PATH) as fh:
+            info = json.load(fh)
+        since = str(info.get("since", ""))[:10]
+        return (f"AI 用量採集器：Redmine API key 已失效（HTTP {info.get('code')}"
+                f"{'，自 ' + since + ' 起' if since else ''}），用量目前無法上傳；"
+                "請輸入 /nineder-skill 重設鑰匙檔")
+    except (OSError, ValueError):
+        return None
+
+
 def main() -> int:
     try:
         sys.stdin.read()  # SessionStart 事件本身用不到，讀掉避免管線卡住
     except Exception:
         pass
+
+    warning = auth_warning()
+    if warning:
+        print(warning)
 
     ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
     already = already_ran_today()
