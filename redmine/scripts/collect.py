@@ -43,7 +43,10 @@ daily_trigger.py（每天第一個 session 啟動時）、resolved_trigger.py（
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -153,6 +156,185 @@ WRITE_ISSUE_TOOLS: dict[str, tuple[str, ...]] = {
 
 
 # ----------------------------------------------------------------------
+# 目的地（#29136）：這份用量要送到哪一台 Redmine、用哪一把金鑰
+# ----------------------------------------------------------------------
+# 資料夾層級的 Redmine 連線（/nineder-project-skill，#29129）可能指向另一台主機或另一個
+# 帳號。對話紀錄每一行都有 cwd，/nineder-project-skill 註冊時把「資料夾 → 主機、金鑰檔」
+# 記在 project-map.json；這裡依 cwd 把每一份對話紀錄分給它的目的地，各自送各自的：
+#   * 查得到對應 → 用該資料夾的主機與金鑰，狀態檔、隔離檔也各自一份（journal 編號只在
+#     單一主機內有意義，兩台主機的編號一定會相撞，所以絕不共用 posted／pending）；
+#   * 查不到（或對應表不存在）→ 機器層級的 DEFAULT_BASE 與 redmine_api_key，與改版前完全一致；
+#   * 同一份紀錄的 cwd 指向不同目的地（對話中途換過資料夾）→ 哪一邊都不送、只記一筆，
+#     寧可漏記也不把編號送到錯的主機（絕不跨主機）；
+#   * 對方主機沒有用量端點（404）→ 安靜跳過，不退回送公司主機，也不動狀態，之後對方
+#     裝了再補；資料夾金鑰檔不存在或被拒（401／403）→ 記為該目的地失敗，不退回機器層級金鑰。
+# 對應表是空的、或不存在時，這整段都不會多讀任何一份對話紀錄。
+NINEDER_DIR = Path.home() / ".claude" / "nineder"
+PROJECT_MAP_PATH = NINEDER_DIR / "project-map.json"
+CWD_CACHE_PATH = NINEDER_DIR / "collector_cwd_cache.json"
+DEFAULT_DEST_ID = "default"
+MIXED_DEST = "mixed"
+# 目前這一輪送的是不是機器層級目的地。環境變數 REDMINE_API_KEY 與金鑰失效旗標檔都只屬於它。
+ACTIVE_DEST_IS_DEFAULT = True
+
+
+def dest_id_of(base: str, key_file: str) -> str:
+    return hashlib.sha1(f"{base}\n{key_file}".encode()).hexdigest()[:12]
+
+
+def load_project_map(path: Path | None = None) -> dict[str, dict]:
+    """讀 project-map.json：{資料夾絕對路徑: {"base":, "key_file":, ...}}。壞檔、缺欄位一律當作沒有。"""
+    try:
+        raw = json.loads((path or PROJECT_MAP_PATH).read_text())
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for folder, ent in raw.items():
+            if isinstance(ent, dict) and ent.get("base") and ent.get("key_file"):
+                out[os.path.normpath(folder)] = {
+                    "base": str(ent["base"]).rstrip("/"), "key_file": str(ent["key_file"])}
+    return out
+
+
+def build_destinations(pmap: dict[str, dict], default_base: str) -> tuple[dict[str, dict], dict[str, str]]:
+    """回傳 (目的地表, 資料夾→目的地代號)。預設目的地永遠存在，而且永遠是 DEFAULT_DEST_ID。"""
+    default_base = default_base.rstrip("/")
+    dests: dict[str, dict] = {DEFAULT_DEST_ID: {
+        "id": DEFAULT_DEST_ID, "base": default_base, "key_path": None, "folders": []}}
+    folder_dest: dict[str, str] = {}
+    for folder, ent in pmap.items():
+        if ent["base"] == default_base and Path(ent["key_file"]) == KEY_PATH:
+            did = DEFAULT_DEST_ID   # 對應到與機器層級完全相同的主機與金鑰：就是機器層級
+        else:
+            did = dest_id_of(ent["base"], ent["key_file"])
+            dests.setdefault(did, {"id": did, "base": ent["base"],
+                                   "key_path": Path(ent["key_file"]), "folders": []})
+        dests[did]["folders"].append(folder)
+        folder_dest[folder] = did
+    return dests, folder_dest
+
+
+def _load_cwd_cache() -> dict:
+    try:
+        data = json.loads(CWD_CACHE_PATH.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cwds_of_file(path: Path, cache: dict) -> list[str]:
+    """一份對話紀錄裡出現過的所有 cwd（只看每一行頂層的 cwd，不看工具內容裡的字串）。
+
+    依檔案指紋快取：沒動過的檔案不重讀。"""
+    stat = path.stat()
+    fp = f"{stat.st_mtime_ns}:{stat.st_size}"
+    ent = cache.get(str(path))
+    if isinstance(ent, dict) and ent.get("fp") == fp:
+        return ent.get("cwds", [])
+    found: set[str] = set()
+    with path.open(errors="replace") as fh:
+        for line in fh:
+            if '"cwd"' not in line:
+                continue
+            try:
+                cwd = json.loads(line).get("cwd")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(cwd, str) and cwd:
+                found.add(cwd)
+    cwds = sorted(found)
+    cache[str(path)] = {"fp": fp, "cwds": cwds}
+    return cwds
+
+
+def partition_files(files: list[Path], folder_dest: dict[str, str]) -> dict[str, set[str] | None]:
+    """把對話紀錄分給目的地：{目的地代號: 檔案路徑集合}；MIXED_DEST 那一份誰都不送。
+
+    對應表是空的時候回 {DEFAULT_DEST_ID: None}（None＝全部），完全不讀任何檔案。"""
+    if not folder_dest:
+        return {DEFAULT_DEST_ID: None}
+    cache = _load_cwd_cache()
+    out: dict[str, set[str] | None] = {}
+    for p in files:
+        try:
+            cwds = cwds_of_file(p, cache)
+        except OSError:
+            continue
+        ids = {folder_dest.get(os.path.normpath(c), DEFAULT_DEST_ID) for c in cwds} or {DEFAULT_DEST_ID}
+        did = next(iter(ids)) if len(ids) == 1 else MIXED_DEST
+        out.setdefault(did, set()).add(str(p))
+    try:
+        CWD_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CWD_CACHE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps({k: v for k, v in cache.items() if os.path.exists(k)}, ensure_ascii=False))
+        tmp.replace(CWD_CACHE_PATH)
+    except OSError:
+        pass
+    out.setdefault(DEFAULT_DEST_ID, set())
+    return out
+
+
+@contextlib.contextmanager
+def use_destination(dest: dict):
+    """這一段期間，狀態檔、隔離檔、金鑰檔都換成該目的地的；預設目的地維持原本的路徑。"""
+    global STATE_PATH, DAILY_REJECTED_LOG_PATH, WRITE_REJECTED_LOG_PATH, KEY_PATH, ACTIVE_DEST_IS_DEFAULT
+    saved = (STATE_PATH, DAILY_REJECTED_LOG_PATH, WRITE_REJECTED_LOG_PATH, KEY_PATH, ACTIVE_DEST_IS_DEFAULT)
+    if dest["id"] != DEFAULT_DEST_ID:
+        did = dest["id"]
+        STATE_PATH = NINEDER_DIR / f"ai_usage_state.{did}.json"
+        DAILY_REJECTED_LOG_PATH = NINEDER_DIR / f"daily_usage_rejected.{did}.jsonl"
+        WRITE_REJECTED_LOG_PATH = NINEDER_DIR / f"write_ledger_rejected.{did}.jsonl"
+        KEY_PATH = dest["key_path"]
+        ACTIVE_DEST_IS_DEFAULT = False
+    try:
+        yield
+    finally:
+        (STATE_PATH, DAILY_REJECTED_LOG_PATH, WRITE_REJECTED_LOG_PATH,
+         KEY_PATH, ACTIVE_DEST_IS_DEFAULT) = saved
+
+
+def probe_usage_feature(base: str, key: str, timeout: float = 15.0) -> str:
+    """問對方主機有沒有用量功能：'ok'、'absent'（404）、'auth'（401／403）、'unreachable'。"""
+    req = urllib.request.Request(f"{base}/issue_provenance/resets.json",
+                                 headers={"X-Redmine-API-Key": key, **VERSION_HEADER})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            return "ok"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "absent"
+        if exc.code in (401, 403):
+            return "auth"
+        return "unreachable"
+    except (urllib.error.URLError, OSError, ValueError):
+        return "unreachable"
+
+
+def dest_blocker(dest: dict, dry_run: bool) -> tuple[str, str | None] | None:
+    """非預設目的地這次能不能送。能送回 None；不能送回 (原因, 說明)。
+
+    原因：key_missing／no_usage_feature／auth_failed／unreachable。只有預設目的地永遠照舊直接送。"""
+    if dest["id"] == DEFAULT_DEST_ID:
+        return None
+    key_path = dest["key_path"]
+    try:
+        key = key_path.read_text().strip()
+    except OSError:
+        key = ""
+    if not key:
+        return ("key_missing", f"資料夾對應的金鑰檔讀不到或是空的：{key_path}")
+    if dry_run:
+        return None      # dry-run 不碰網路
+    status = probe_usage_feature(dest["base"], key)
+    if status == "ok":
+        return None
+    return {"absent": ("no_usage_feature", "對方主機沒有用量功能（404），安靜跳過"),
+            "auth": ("auth_failed", "資料夾金鑰被對方主機拒絕（401／403）"),
+            "unreachable": ("unreachable", "連不上對方主機，下次再試")}[status]
+
+
+# ----------------------------------------------------------------------
 # 狀態
 # ----------------------------------------------------------------------
 
@@ -249,7 +431,7 @@ def release_lock(held: bool) -> None:
 
 def api_key() -> str:
     key = os.environ.get("REDMINE_API_KEY")
-    if key:
+    if key and ACTIVE_DEST_IS_DEFAULT:   # 環境變數只屬於機器層級；資料夾目的地一律只用它自己的金鑰檔（#29136）
         return key.strip()
     try:
         return KEY_PATH.read_text().strip()
@@ -1219,17 +1401,32 @@ def run_batch_correction(args) -> dict:
         return {"exit_code": 0, "issues": 0}
 
     final = compute_batch_correction(events)
-    key = "" if args.dry_run else api_key()
-    result = apply_batch_corrections(final, session_id, args.base, key, args.dry_run, args.verbose)
+    # 校正要送回這個 session 當初建票的那台主機（#29136）；跨目的地的 session 不校正。
+    dests, folder_dest = build_destinations(load_project_map(), args.base)
+    did = DEFAULT_DEST_ID
+    if folder_dest:
+        parts = partition_files([path], folder_dest)
+        did = next((d for d, ps in parts.items() if ps and str(path) in ps), DEFAULT_DEST_ID)
+    if did == MIXED_DEST:
+        print("這個 session 的 cwd 指向不同目的地，為免送錯主機，不校正")
+        return {"exit_code": 1}
+    dest = dests[did]
+    block = dest_blocker(dest, args.dry_run)
+    if block:
+        print(f"[目的地 {did}] {block[1]}")
+        return {"exit_code": 0 if block[0] == "no_usage_feature" else 1}
+    with use_destination(dest):
+        key = "" if args.dry_run else api_key()
+        result = apply_batch_corrections(final, session_id, dest["base"], key, args.dry_run, args.verbose)
 
-    print(f"session {session_id}：{len(events)} 個建立事件，{len(final)} 張議題")
-    if not args.dry_run:
-        print(f"已校正 {result['corrected']}，已存在略過 {result['skipped']}，"
-              f"議題已不存在或不可見 {result['gone']}，失敗 {result['failed']}")
-        state = load_state()
-        stat = path.stat()
-        state["correction_files"][str(path)] = f"{stat.st_mtime_ns}:{stat.st_size}"
-        save_state(state)
+        print(f"session {session_id}：{len(events)} 個建立事件，{len(final)} 張議題")
+        if not args.dry_run:
+            print(f"已校正 {result['corrected']}，已存在略過 {result['skipped']}，"
+                  f"議題已不存在或不可見 {result['gone']}，失敗 {result['failed']}")
+            state = load_state()
+            stat = path.stat()
+            state["correction_files"][str(path)] = f"{stat.st_mtime_ns}:{stat.st_size}"
+            save_state(state)
     return {"exit_code": 1 if result["failed"] else 0, "issues": len(final), **result}
 
 
@@ -1465,6 +1662,24 @@ def retry_rejected(base: str, key: str, dry_run: bool = False,
     return result
 
 
+def retry_rejected_all(args) -> dict:
+    """對機器層級與每個資料夾目的地各重放一次它自己的隔離檔（#29136）。
+
+    每一筆一律送回當初那台主機：隔離檔本來就是各目的地各一份，不看現在在哪個資料夾執行。
+    資料夾目的地：金鑰檔讀不到或對方主機沒有用量功能（404）就整份跳過、檔案原樣留著。"""
+    dests, _ = build_destinations(load_project_map(), args.base)
+    total = {"recovered": 0, "exists": 0, "still_gone": 0, "failed": 0, "total": 0}
+    for dest in dests.values():
+        if dest_blocker(dest, args.dry_run) is not None:
+            continue
+        with use_destination(dest):
+            key = "" if args.dry_run else api_key()
+            r = retry_rejected(dest["base"], key, args.dry_run)
+        for k in total:
+            total[k] += r[k]
+    return total
+
+
 def post_daily(base: str, key: str, rows: list[dict], timeout: float = 20.0) -> dict:
     """送一批每日台帳列。伺服器整批一個交易——任何一列不合法就整批拒絕。
 
@@ -1651,12 +1866,20 @@ def emit_pending(session: str | None, base: str = DEFAULT_BASE) -> int:
     # 這段期間若有直接打 REST API 的寫入（#28065），那段用量歸給那次寫入，不能再被
     # 下一次 MCP 寫入帶走一次。hook 必須快而且寧可不帶也不能壞：任何失敗都退回舊行為
     # （不比對），絕不讓查詢拖垮寫入。
+    # 比對要對著這個 session 真正寫入的那台主機、用那把金鑰（#29136）；跨目的地的就不比對。
     api_matches: dict = {}
     try:
         files = sorted(PROJECTS_DIR.glob("*/*.jsonl"))
-        api_matches, _stats, _unresolved = resolve_api_matches(
-            [path], files, base, api_key(), since=time.time() - PENDING_LOOKBACK_SECONDS,
-            timeout=PENDING_LOOKUP_TIMEOUT)
+        dests, folder_dest = build_destinations(load_project_map(), base)
+        parts = partition_files(files, folder_dest)
+        did = next((d for d, ps in parts.items() if ps is None or str(path) in ps), DEFAULT_DEST_ID)
+        if did != MIXED_DEST:
+            ps = parts.get(did)
+            same = files if ps is None else [p for p in files if str(p) in ps]
+            with use_destination(dests[did]):
+                api_matches, _stats, _unresolved = resolve_api_matches(
+                    [path], same, dests[did]["base"], api_key(),
+                    since=time.time() - PENDING_LOOKBACK_SECONDS, timeout=PENDING_LOOKUP_TIMEOUT)
     except (Exception, SystemExit):  # noqa: BLE001
         api_matches = {}
     _segments, leftover, session_id, _day_chunks = parse_transcript(path, api_matches)
@@ -1704,8 +1927,7 @@ def main() -> int:
         return emit_pending(args.session, args.base)
 
     if args.retry_rejected:
-        key = "" if args.dry_run else api_key()
-        r = retry_rejected(args.base, key, args.dry_run)
+        r = retry_rejected_all(args)
         print(f"隔離檔共 {r['total']} 筆：補回 {r['recovered']}、伺服器已有 {r['exists']}、"
               f"仍已不存在 {r['still_gone']}、暫時失敗 {r['failed']}")
         return 0 if r["failed"] == 0 else 1
@@ -1735,7 +1957,7 @@ def main() -> int:
 
     try:
         try:
-            result = _scan_and_send(args)
+            result = _run_destinations(args)
         except Exception as exc:  # noqa: BLE001
             # 排程改走事件觸發，沒有人盯著終端機——例外往外拋一樣要被記下來，
             # 不能只在拋出的當下印一次就消失（#27090 驗收第九組）。
@@ -1758,11 +1980,72 @@ def main() -> int:
         # 沒有東西要送時 exit_code 仍是 0，但金鑰被拒的那次不該記成 ok:true
         result["auth_failed"] = RESETS_AUTH
         result["ok"] = False
+    if result.get("dest_failed"):
+        # 資料夾層級的目的地失敗（金鑰檔讀不到、被拒）：明確標成失敗，不退回機器層級（#29136）
+        result["ok"] = False
     log_run(result)
     return result["exit_code"]
 
 
-def _scan_and_send(args) -> dict:
+def _run_destinations(args) -> dict:
+    """依對話的 cwd 把每份對話紀錄分給它的目的地，各自跑一輪（#29136）。
+
+    傳回的是機器層級那一輪的結果（形狀與改版前一致），另外附上 destinations（各資料夾目的地的
+    摘要）、mixed_files（跨目的地而不送的份數）、dest_failed。非預設目的地先跑、預設最後跑：
+    RESETS_AUTH 這個全域旗標要停在機器層級那一輪的值，main 才判得對。"""
+    pmap = load_project_map()
+    dests, folder_dest = build_destinations(pmap, args.base)
+    parts = partition_files(sorted(PROJECTS_DIR.glob("*/*.jsonl")), folder_dest)
+    mixed = sorted(parts.pop(MIXED_DEST, None) or [])
+    summaries: list[dict] = []
+    dest_failed = False
+    other_exit = 0
+    for did in [d for d in dests if d != DEFAULT_DEST_ID]:
+        dest = dests[did]
+        allowed = parts.get(did) or set()
+        entry = {"id": did, "base": dest["base"], "folders": len(dest["folders"]), "files": len(allowed)}
+        summaries.append(entry)
+        with use_destination(dest):
+            has_state = STATE_PATH.exists()
+        if not allowed and not has_state:
+            entry["status"] = "no_files"
+            continue
+        block = dest_blocker(dest, args.dry_run)
+        if block:
+            entry["status"], entry["detail"] = block
+            if block[0] in ("key_missing", "auth_failed"):
+                dest_failed = True
+            print(f"[目的地 {did} {dest['base']}] {block[1]}")
+            continue
+        sub = copy.copy(args)
+        sub.base = dest["base"]
+        print(f"[目的地 {did} {dest['base']}] 資料夾 {len(dest['folders'])} 個、對話 {len(allowed)} 份")
+        with use_destination(dest):
+            r = _scan_and_send(sub, allowed)
+        entry["status"] = "done"
+        entry["exit_code"] = r["exit_code"]
+        entry["write_ledger"] = r["write_ledger"]
+        entry["daily_ledger"] = r["daily_ledger"]
+        entry["reconcile"] = r["reconcile"]
+        if RESETS_AUTH in (401, 403):
+            entry["status"], entry["auth_failed"] = "auth_failed", RESETS_AUTH
+            dest_failed = True
+        other_exit = max(other_exit, r["exit_code"])
+    if mixed:
+        print(f"有 {len(mixed)} 份對話紀錄的 cwd 指向不同目的地（對話中途換過資料夾），"
+              "為免送錯主機，這幾份不送")
+    result = _scan_and_send(args, parts.get(DEFAULT_DEST_ID))
+    result["exit_code"] = max(result["exit_code"], other_exit)
+    if summaries:
+        result["destinations"] = summaries
+    if mixed:
+        result["mixed_files"] = len(mixed)
+    if dest_failed:
+        result["dest_failed"] = True
+    return result
+
+
+def _scan_and_send(args, allowed: set[str] | None = None) -> dict:
     state = load_state()
     posted = set(state.get("posted", []))
     gone_ids = set(state.get("gone", []))
@@ -1787,8 +2070,8 @@ def _scan_and_send(args) -> dict:
     # 資料仍然一筆都不會少，只是慢一輪才問到。
     resets = [] if (args.dry_run or args.baseline) else fetch_resets(
         args.base, key, state.get("last_reset_check"))
-    if not (args.dry_run or args.baseline):
-        update_auth_flag(RESETS_AUTH)
+    if not (args.dry_run or args.baseline) and ACTIVE_DEST_IS_DEFAULT:
+        update_auth_flag(RESETS_AUTH)   # 旗標檔說的是機器層級金鑰，資料夾目的地不碰它
     reset_days: set[str] = set()
     for r in resets:
         reset_days |= days_in_range(r["range_from"], r["range_to"])
@@ -1802,6 +2085,8 @@ def _scan_and_send(args) -> dict:
               "這些天會忽略本地既有的去重紀錄，強制重新掃描重送")
 
     files = sorted(PROJECTS_DIR.glob("*/*.jsonl"))
+    if allowed is not None:   # #29136：只處理分給這個目的地的對話紀錄
+        files = [p for p in files if str(p) in allowed]
     scanned = skipped = 0
     to_send: list[tuple[int, dict]] = []
     issue_to_send: list[tuple[int, dict]] = []   # REST 建票沒有 journal：掛在議題建立列（#28065）
