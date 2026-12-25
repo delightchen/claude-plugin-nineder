@@ -1,9 +1,11 @@
 ---
 name: nineder-skill
-description: 當使用者輸入 `/nineder-skill`，或說「這台機器怎麼裝公司的 Skill」「幫我設定 Redmine／Google 連線」「公司有哪些 Skill 我還沒裝」「我的 Skill 是不是舊了」「我的 plugin／collect.py 是不是最新版」「新機器要怎麼開始」時使用。本 skill 是公司 Skill 的單一來源同步器與新機器的唯一安裝入口：跑「機器健檢七格」（Redmine API key 鑰匙檔、兩個 MCP 的註冊與登入、Skill 同步、Google 帳號綁定），缺哪格補哪格；耐德集團工作區已核可（Resolved 或 Published）的 Skill 由它自動裝進 ~/.claude/skills/ 並保持一致，其他專案的列出並給一列一支的安裝指令。只讀不寫 Redmine。要產出新 Skill 或升版是 /redmine-skill-create；要換綁 Google 帳號可直接用 /nineder-google-login。執行期間對使用者說的話一律繁體中文。
+description: 當使用者輸入 `/nineder-skill`，或說「這台機器怎麼裝公司的 Skill」「幫我設定 Redmine／Google 連線」「公司有哪些 Skill 我還沒裝」「我的 Skill 是不是舊了」「我的 plugin／collect.py 是不是最新版」「新機器要怎麼開始」時使用。本 skill 是公司 Skill 的單一來源同步器與新機器的唯一安裝入口：跑「機器健檢七格」（Redmine API key 鑰匙檔、兩個 MCP 的註冊與登入、Skill 同步、Google 帳號綁定），缺哪格補哪格；耐德集團工作區已核可（Published）的 Skill 由它自動裝進 ~/.claude/skills/ 並保持一致，其他專案的列出並給一列一支的安裝指令。只讀不寫 Redmine。要產出新 Skill 或升版是 /redmine-skill-create；要換綁 Google 帳號可直接用 /nineder-google-login。執行期間對使用者說的話一律繁體中文。
 ---
 
-> 版本：v1.15（2026-12-25）｜方法正本：Redmine #26915
+> 版本：v1.16（2026-12-25）｜方法正本：Redmine #26915
+
+**v1.16 新增**（#29410）：過渡期結束，只有 `Published` 視為已核可；`Resolved` 不再安裝、更新，也不能 `--install`，已裝的版本維持不動。
 
 **v1.15 新增**（#29410）：Skill 的核可狀態改版過渡期，`Resolved` 與 `Published` 都視為已核可——47 自動安裝與更新、其他專案的安裝指令、`--install`、跨專案下架的同名防護一律兩者都認。清單改為抓全部狀態後依狀態名稱篩選（`Published` 是結案狀態）。`Cancelled`／`Rejected` 下架與審查中不下架的行為不變。下一版 v1.16 移除 `Resolved`。
 

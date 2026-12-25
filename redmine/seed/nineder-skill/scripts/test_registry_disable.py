@@ -220,7 +220,7 @@ def scenario_fetch_registry():
 
 
 def scenario_name_reuse_conflict():
-    """名字重複使用防護：舊票 Cancelled 留在 registry 裡，但同名新票現在是 Resolved
+    """名字重複使用防護：舊票 Cancelled 留在 registry 裡，但同名新票現在是 Published
     （resolved_names 有這個名字）→ 不下架，記進 conflict，不當成安全閥（不進 dev_skipped）。"""
     home = tempfile.mkdtemp(prefix='nsr-test-')
     try:
@@ -233,7 +233,7 @@ def scenario_name_reuse_conflict():
         disabled, malformed, dev_skipped, conflict = ns['apply_registry_disable'](entries, dry=False)
         check('無衝突時: 正常下架', len(disabled) == 1 and len(conflict) == 0)
 
-        # 重裝一次，這次名字現在有一張 Resolved 票在用
+        # 重裝一次，這次名字現在有一張 Published 票在用
         make_skill(home, 'redmine-git-parallel-build')
         disabled2, malformed2, dev_skipped2, conflict2 = ns['apply_registry_disable'](
             entries, dry=False, resolved_names={'redmine-git-parallel-build'})

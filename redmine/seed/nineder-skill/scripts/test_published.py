@@ -49,7 +49,7 @@ report = json.loads(run('--report'))
 auto = run('--auto'); inst = run('--install', '6'); bad = run('--install', '8')
 checks = {
     '47 Published 新票會安裝': ver(home, 'pub-new') == 'v2.0',
-    '47 Resolved 照舊更新': ver(home, 'res-upd') == 'v2.0',
+    '47 Resolved 不再更新': ver(home, 'res-upd') == 'v1.0',
     '47 Published 會更新': ver(home, 'pub-upd') == 'v2.0',
     'In Progress 維持舊版': ver(home, 'review') == 'v1.0' and 'review 審查中' in auto,
     'Cancelled 會停用': ver(home, 'gone') is None,
