@@ -6,12 +6,12 @@
 #   sync.sh --auto            SessionStart hook 用：靜默；缺鑰匙／斷網 exit 0；有變動才印一行
 #   sync.sh --sync            cron 用：同 --auto
 #   sync.sh --report          互動用：印 JSON 給 /nineder-skill 渲染成健檢報告（不寫檔）
-#   sync.sh --install <票號>  安裝／更新任一專案的一支 Resolved Skill（其他專案的一列一支指令就是它）
+#   sync.sh --install <票號>  安裝／更新任一專案的一支已核可（Resolved 或 Published）Skill（其他專案的一列一支指令就是它）
 #   任何模式可加 --dry-run    只比對不寫任何檔
 #
 # 設計要點（全部有票面依據，改之前先讀 #26915）：
 #   * 鑰匙：環境變數 REDMINE_API_KEY → 鑰匙檔 ~/.claude/nineder/redmine_api_key → 都沒有＝缺鑰匙
-#   * 自動範圍：只有 AUTO_PROJECT_IDS（47 耐德集團工作區）的 Resolved 自動裝／更新／下架
+#   * 自動範圍：只有 AUTO_PROJECT_IDS（47 耐德集團工作區）的已核可（Resolved 或 Published）票自動裝／更新／下架
 #   * 砍光同名：先下載並驗證通過，才整目錄刪除 ~/.claude/skills/<名稱>/ 再解開；驗證失敗一個位元組都不動
 #   * 不砍：名稱不在 47 集合裡的目錄、plugin cache、目前 project 的 .claude/skills（同名影子只警告）
 #   * 下架：47 的票變成 Cancelled／Rejected → 搬到 ~/.claude/nineder/disabled/<名稱>.disabled-<日期>（不留在 skills/ 底下，
@@ -27,15 +27,17 @@
 #     跳過本次下架偵測。這把應是獨立的唯讀 Project Access Token（Reporter＋read_api），跟
 #     #27128 plugin 寫入用的那把（Maintainer＋api）分開，最小權限。
 #     快取：不做，每次同步都抓最新（#27128 那邊已確認：單一小檔案的一次 GET，成本可忽略）。
-#     名字重複使用防護：registry 裡的名字如果現在有任一張 Resolved 的 Skill 票在用（用既有的
+#     名字重複使用防護：registry 裡的名字如果現在有任一張已核可的 Skill 票在用（用既有的
 #     `resolved` 查詢結果比對，不多打網路），代表這個名字已經重新啟用，不下架，只記一筆
 #     conflict、印一行提示——是否清掉舊 registry 項目留給人工或 #27128 判斷，sync.sh 不自動決定
 #     （這個決策不該由每台機器各自認定，registry 是全公司共用的同一份資料）。
-#   * 審查中不下架（#26915 驗收 15）：票從 Resolved 退回 In Progress 等非終結狀態時，本機不裝、不更新、不下架，
-#     維持上一個 Resolved 版本並印一行提示 —— 升版送審期間全員不該失去這支 skill
+#   * 審查中不下架（#26915 驗收 15）：票從已核可狀態退回 In Progress 等非終結狀態時，本機不裝、不更新、不下架，
+#     維持上一個核可版本並印一行提示 —— 升版送審期間全員不該失去這支 skill
 #   * 開發保護：目錄裡有 .nineder-dev 標記檔 → 本腳本完全不碰該目錄，只在報告標「開發中」
 #   * 自我更新：本腳本自己也在 47 集合裡；整支邏輯包在 main() 裡，bash 會先讀完整個函式再執行，
 #     所以刪掉自己所在的目錄不影響這一次執行
+#   * git 留底（v1.14，#27363）：覆蓋／下架前後在 ~/.claude/skills commit（只動同步器動到的路徑，不用 git add .；
+#     沒變動不產生空 commit；不是 git repo 或 git 失敗只印一行提示，同步照常完成）
 #   * fail-open：--auto／--sync 任何錯誤都 exit 0，不阻擋對話開始
 set -u
 
@@ -43,13 +45,14 @@ main() {
   local mode="${1:---auto}"
   command -v python3 >/dev/null 2>&1 || { [ "$mode" = "--report" ] && echo '{"error":"python3 not found"}'; return 0; }
   python3 - "$@" <<'PY'
-import datetime, glob, io, json, os, re, shutil, sys, tarfile, tempfile, time, urllib.error, urllib.request
+import datetime, glob, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, urllib.error, urllib.request
 
 BASE = 'https://redmine.nineder.com'
 AUTO_PROJECT_IDS = {47}                 # 耐德集團工作區。要開放第二個專案改這裡（並改 #26915）
 SKILL_TRACKER_ID = 13
-RESOLVED = 'Resolved'
-DISABLE_STATUSES = {'Cancelled', 'Rejected'}   # 只有這兩個狀態才下架；其餘非 Resolved 一律保留舊版（#26915 驗收 5 與 15）
+# #29410 過渡期：兩個都算已核可；v1.16 移除 'Resolved'
+APPROVED_STATUSES = {'Resolved', 'Published'}
+DISABLE_STATUSES = {'Cancelled', 'Rejected'}   # 只有這兩個狀態才下架；其餘非核可狀態一律保留舊版（#26915 驗收 5 與 15）
 HOME = os.path.expanduser('~')
 SKILLS = os.path.join(HOME, '.claude', 'skills')
 STATE = os.path.join(HOME, '.claude', 'nineder')
@@ -81,6 +84,40 @@ if mode == '--install':
 out_lines = []
 def say(s):
     out_lines.append(s)
+
+# ---------- git 留底（#27363）----------
+# place() 會整個目錄 rmtree 再搬新的進來；為了讓「歷史版本靠本機 git」成立，覆蓋前先把舊版 commit、
+# 覆蓋後再把新版 commit。只 add／commit 同步器動到的路徑（git commit -- <paths>），不用 git add .，
+# 所以工作目錄裡其他人手改到一半的東西不會被帶進去。不是 git repo 或任何 git 指令失敗 → fail-open，只記一行提示。
+def _git(*a):
+    return subprocess.run(['git', '-C', SKILLS, *a], capture_output=True, text=True, timeout=30)
+
+def git_snapshot(names, msg):
+    """把 names（SKILLS 底下的目錄名）目前的狀態 commit 起來。回 ('committed', sha)／('clean', None)／('skip', 原因)。"""
+    try:
+        if not os.path.isdir(SKILLS): return 'skip', '沒有 skills 目錄'
+        top = _git('rev-parse', '--show-toplevel')
+        if top.returncode != 0 or os.path.realpath(top.stdout.strip()) != os.path.realpath(SKILLS):
+            return 'skip', '不是 git repo'
+        paths = []
+        for n in names:
+            if os.path.exists(os.path.join(SKILLS, n)) or _git('ls-files', '--', n).stdout.strip():
+                paths.append(n)
+        if not paths: return 'clean', None
+        if _git('add', '-A', '--', *paths).returncode != 0: return 'skip', 'git add 失敗'
+        if _git('diff', '--cached', '--quiet', '--', *paths).returncode == 0: return 'clean', None   # 沒變動：不產生空 commit
+        ident = []
+        if not _git('config', 'user.name').stdout.strip(): ident += ['-c', 'user.name=nineder-skill-sync']
+        if not _git('config', 'user.email').stdout.strip(): ident += ['-c', 'user.email=nineder-skill-sync@localhost']
+        r = _git(*ident, '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '-m', msg, '--', *paths)
+        if r.returncode != 0: return 'skip', 'git commit 失敗'
+        return 'committed', _git('rev-parse', '--short', 'HEAD').stdout.strip()
+    except Exception as e:
+        return 'skip', f'{e.__class__.__name__}'
+
+def git_note(status):
+    if status[0] == 'skip':
+        say(f'nineder-skill：未能在 ~/.claude/skills 留底（{status[1]}），舊版不會被保留；同步本身已完成')
 
 # ---------- 鑰匙 ----------
 def load_key():
@@ -151,9 +188,9 @@ def apply_registry_disable(entries, dry, resolved_names=frozenset()):
     比對依 name 對本機資料夾名稱，不看安裝來源；已下架過的（資料夾已不在 SKILLS 底下）自然被
     isdir 擋掉，不會重複動作；.nineder-dev 與自我保護兩個安全閥與 47 下架共用同一套語意。
 
-    resolved_names：目前全公司任一個 Resolved 的 Skill 票用掉的名字集合（呼叫端從既有的
+    resolved_names：目前全公司任一個已核可的 Skill 票用掉的名字集合（呼叫端從既有的
     `resolved` 查詢結果算出，不必多打一次網路）。名字被重複使用時（舊票 Cancelled 留在
-    registry 裡、同名新票後來又 Resolved），這個名字現在有活的版本，不下架——只跳過並記進
+    registry 裡、同名新票後來又核可），這個名字現在有活的版本，不下架——只跳過並記進
     conflict，是否清掉舊 registry 項目留給 #27128 那邊或人工判斷，不在這裡自動決定。"""
     disabled, malformed, dev_skipped, conflict = [], [], [], []
     for entry in entries:
@@ -209,6 +246,95 @@ def local_skills():
         res[name] = {'version': v, 'dev': os.path.exists(os.path.join(SKILLS, name, '.nineder-dev'))}
     return res
 
+# ---------- redmine plugin 開機腳本版本（v1.10，#27248）----------
+# 跟上面的 Skill 同步是兩套不同的東西：這裡查的是 ai_usage_inline.py／collect.py
+# 這些 Python 腳本，不是 SKILL.md。比對基準是本機找得到的 redmine plugin 目錄裡
+# 版本最高的那一份（來源都是 GitLab nineder/claude/plugin 的 main，經私有 GitHub
+# 鏡像與組織派發送到本機，見 #27320）。
+STABLE_BIN = os.path.join(STATE, 'bin')
+STABLE_BIN_FILES = ['bootstrap.py', 'bootstrap.sh', 'issue_context.sh', 'run_if_exists.py',
+                    'ai_usage_inline.py', 'collect.py', 'daily_trigger.py', 'resolved_trigger.py']
+
+def _redmine_plugin_version(root):
+    try:
+        d = json.load(open(os.path.join(root, '.claude-plugin', 'plugin.json'), encoding='utf-8'))
+        if d.get('name') != 'redmine' or not os.path.isfile(os.path.join(root, 'scripts', 'bootstrap.sh')):
+            return None
+        return tuple(int(x) for x in str(d.get('version', '')).split('.'))
+    except Exception:
+        return None
+
+def find_plugin_source_root():
+    """回傳本機所有 redmine plugin 目錄中版本最高的一份，找不到回 None（v1.11，#27320）。
+
+    v1.10 只看 CLAUDE_PLUGIN_ROOT 與 CLI marketplace；只用桌面版的機器兩者都沒有
+    （plugin 在組織派發目錄），因此永遠回報「查不到來源」。與 plugin 4.1.11 的
+    bootstrap.py resolve_plugin_root() 同一套規則：只認 name 為 redmine 且有
+    scripts/ 的目錄，取版本最高者，避免被很久沒更新的 CLI cache 帶回舊版。
+    """
+    cands = []
+    env = os.environ.get('CLAUDE_PLUGIN_ROOT')
+    if env: cands.append(env)
+    for base in [os.path.join(HOME, 'Library', 'Application Support', 'Claude')] + \
+            ([os.path.join(os.environ['APPDATA'], 'Claude')] if os.environ.get('APPDATA') else []):
+        cands += glob.glob(os.path.join(base, 'local-agent-mode-sessions', '*', '*', 'rpm', '*'))
+    cands += glob.glob(os.path.join(HOME, '.claude', 'plugins', 'marketplaces', '*', 'redmine'))
+    cands += glob.glob(os.path.join(HOME, '.claude', 'plugins', 'cache', '*', 'redmine', '*'))
+    best = None
+    for c in cands:
+        v = _redmine_plugin_version(c)
+        if v is not None and (best is None or v > best[0]):
+            best = (v, c)
+    return best[1] if best else None
+
+def plugin_status():
+    root = find_plugin_source_root()
+    if root is None:
+        return {'source_found': False, 'root': None, 'version': None, 'files': []}
+    try:
+        latest_version = json.load(open(os.path.join(root, '.claude-plugin', 'plugin.json'))).get('version')
+    except Exception:
+        latest_version = None
+    files = []
+    for name in STABLE_BIN_FILES:
+        src = os.path.join(root, 'scripts', name)
+        if not os.path.isfile(src):
+            continue  # 這版 plugin 本來就沒有這支檔案
+        dst = os.path.join(STABLE_BIN, name)
+        if not os.path.isfile(dst):
+            files.append({'name': name, 'state': 'missing'}); continue
+        try:
+            same = open(src, 'rb').read() == open(dst, 'rb').read()
+        except OSError:
+            files.append({'name': name, 'state': 'error'}); continue
+        files.append({'name': name, 'state': 'ok' if same else 'stale'})
+    return {'source_found': True, 'root': root, 'version': latest_version, 'files': files}
+
+def refresh_stable_bin():
+    """--auto／--sync：把 ~/.claude/nineder/bin/ 裡比 plugin 來源舊或缺少的開機腳本補齊（v1.11，#27320）。
+
+    4.1.11 之前的 bin/bootstrap.py 找不到組織派發目錄，自己永遠換不成新版；但每次
+    SessionStart 它都會呼叫本檔 --auto，所以由這裡補一次，之後就交回 bootstrap.py。
+    bin/ 不存在代表這台機器沒裝過 plugin 的 hook，不自己建立。只動本機檔案，不需要
+    API key；任何錯誤都吞掉（fail-open）。
+    """
+    if not os.path.isdir(STABLE_BIN):
+        return None
+    st = plugin_status()
+    todo = [f['name'] for f in st['files'] if f['state'] in ('stale', 'missing')]
+    if not todo or dry:
+        return {'version': st['version'], 'files': todo, 'applied': False}
+    done = []
+    for name in todo:
+        try:
+            dst = os.path.join(STABLE_BIN, name)
+            shutil.copy2(os.path.join(st['root'], 'scripts', name), dst)
+            os.chmod(dst, os.stat(dst).st_mode | 0o111)
+            done.append(name)
+        except OSError:
+            continue
+    return {'version': st['version'], 'files': done, 'applied': True}
+
 # ---------- 安裝（先驗再砍再解） ----------
 def cf(issue, cid):
     for c in issue.get('custom_fields', []):
@@ -262,7 +388,11 @@ def fetch_and_verify(issue_id, name, ver, key):
 def place(tmp, name):
     target = os.path.join(SKILLS, name)
     os.makedirs(SKILLS, exist_ok=True)
-    if os.path.isdir(target): shutil.rmtree(target)          # 砍光同名：只有 ~/.claude/skills/<name>/，且已驗證通過
+    if os.path.isdir(target):
+        # 覆蓋前先把舊版留進 git（#27363）；只動這一個目錄的路徑
+        st = git_snapshot([name], f'nineder-skill 自動同步：覆蓋 {name} 前的快照（同步器產生，非人工 commit）')
+        if st[0] == 'skip': git_note(st)
+        shutil.rmtree(target)          # 砍光同名：只有 ~/.claude/skills/<name>/，且已驗證通過
     shutil.move(tmp, target)
     for root, dirs, files in os.walk(target):
         for f in files:
@@ -276,6 +406,7 @@ def main():
     result = {'mode': mode, 'dry_run': dry, 'key': {'source': ksrc, 'valid': None}, 'wiki': WIKI,
               'mcp': {}, 'auto_project_ids': sorted(AUTO_PROJECT_IDS), 'auto': [], 'installed': [], 'updated': [], 'disabled': [],
               'dev_skipped': [], 'ahead': [], 'failed': [], 'others': [], 'shadows': [], 'set47': [], 'local_other': [], 'reviewing': [],
+              'plugin': {'source_found': False, 'root': None, 'version': None, 'files': []},
               'registry': {'ok': None, 'error': None, 'entries': 0}, 'registry_disabled': [], 'registry_malformed': [],
               'registry_conflict': [], 'last_sync': None, 'error': None}
     # MCP 註冊狀態（只看檔案，不碰 MCP）
@@ -287,6 +418,16 @@ def main():
         result['mcp'] = {'nineder-redmine': None, 'nineder-google': None}
     try: result['last_sync'] = json.load(open(LAST))
     except Exception: pass
+
+    # 開機腳本補齊（v1.11）：放在鑰匙檢查之前——只動本機檔案，沒有 key 的機器也要能補
+    if mode in ('--auto', '--sync'):
+        try:
+            rb = refresh_stable_bin()
+            if rb and rb['files']:
+                say(f'nineder-skill：{"[dry-run] 將" if not rb["applied"] else "已"}更新 {len(rb["files"])} 支開機腳本到 ~/.claude/nineder/bin/'
+                    f'（redmine plugin v{rb["version"]}：{"、".join(rb["files"])}）')
+        except Exception:
+            pass
 
     if not key:
         if report: result['key']['valid'] = False; print(json.dumps(result, ensure_ascii=False)); return
@@ -303,7 +444,9 @@ def main():
             return
     try:
         try:
-            resolved = paged(f'/issues.json?tracker_id={SKILL_TRACKER_ID}&status_id=3', key)      # 3 = Resolved
+            # 抓全部狀態再用名稱篩：Published 是結案狀態，不寫死狀態 id
+            approved = [i for i in paged(f'/issues.json?tracker_id={SKILL_TRACKER_ID}&status_id=*', key)
+                        if i['status']['name'] in APPROVED_STATUSES]
             set47 = []
             for pid in AUTO_PROJECT_IDS:
                 set47 += paged(f'/issues.json?project_id={pid}&tracker_id={SKILL_TRACKER_ID}&status_id=*', key)
@@ -313,6 +456,10 @@ def main():
             result['error'] = f'HTTP {e.code}'
             if report: print(json.dumps(result, ensure_ascii=False))
             elif mode == '--install': print(f'Redmine 回 HTTP {e.code}：API key 無效或無權限')
+            elif e.code in (401, 403):
+                # v1.12：金鑰失效不能靜默——否則 collector 每天 401、AI 用量一筆都送不出去，卻沒人知道
+                say('nineder-skill：Redmine API key 已失效（HTTP %d），AI 用量目前無法上傳；'
+                    '請新開對話輸入 /nineder-skill 重設鑰匙檔（手冊：%s）' % (e.code, WIKI))
             return
         except Exception as e:
             result['error'] = f'網路：{e.__class__.__name__}'
@@ -327,25 +474,28 @@ def main():
             if n: names47[n] = i
         result['set47'] = sorted(names47)
 
-        # ---- --install <票號>：任一專案的 Resolved 一支 ----
+        # ---- --install <票號>：任一專案已核可的一支 ----
         if mode == '--install':
-            i = next((x for x in resolved if x['id'] == install_id), None)
+            i = next((x for x in approved if x['id'] == install_id), None)
             if not i:
-                print(f'#{install_id} 不是 Resolved 的 Skill 票（或你無權看到）'); return
+                print(f'#{install_id} 不是已核可的 Skill 票（或你無權看到）'); return
             n, v = cf(i, 27), cf(i, 28)
             if not n or not v: print(f'#{install_id} 票頭缺 Skill 名稱或現行版本'); return
             if local.get(n, {}).get('dev'): print(f'{n}：有 .nineder-dev 標記，開發中，不動'); return
             if dry: print(f'[dry-run] 會安裝 {n} {v}'); return
             tmp, note = fetch_and_verify(i['id'], n, v, key)
             if not tmp: print(f'{n} 安裝失敗：{note}'); return
-            place(tmp, n); print(f'{n} {v} 安裝完成（#{i["id"]}，{note}）；新開對話生效')
+            place(tmp, n)
+            git_note(git_snapshot([n], f'nineder-skill 自動同步（--install）：{n} → {v}（#{i["id"]}；同步器產生，非人工 commit）'))
+            print(f'{n} {v} 安裝完成（#{i["id"]}，{note}）；新開對話生效')
             return
 
         # ---- 47 自動 ----
-        for i in resolved:
+        for i in approved:
             n, v = cf(i, 27), cf(i, 28)
             pid = i.get('project', {}).get('id')
             entry = {'issue': i['id'], 'name': n, 'remote': v, 'project': i.get('project', {}).get('name'),
+                     'subject': i.get('subject', ''),
                      'local': vs(local.get(n, {}).get('version')) if n in local else None}
             if pid not in AUTO_PROJECT_IDS:
                 if not n or not v: continue
@@ -373,9 +523,9 @@ def main():
             entry['state'] = 'installed' if n not in local else 'updated'
             (result['installed'] if n not in local else result['updated']).append({**entry, 'file': note})
 
-        # ---- 47 下架：本機有、票已 Cancelled／Rejected；其餘非 Resolved 只提示不動 ----
+        # ---- 47 下架：本機有、票已 Cancelled／Rejected；其餘非核可狀態只提示不動 ----
         for n, i in names47.items():
-            if i['status']['name'] == RESOLVED or n not in local: continue
+            if i['status']['name'] in APPROVED_STATUSES or n not in local: continue
             if n == SELF:
                 # 同步器不自我下架：搬走自己會讓這台機器失去同步能力，且要等 plugin bootstrap 重種才回得來
                 result['failed'].append({'issue': i['id'], 'name': n, 'state': 'self_not_resolved',
@@ -383,7 +533,7 @@ def main():
                 continue
             if local[n]['dev']: result['dev_skipped'].append({'issue': i['id'], 'name': n, 'status': i['status']['name']}); continue
             if i['status']['name'] not in DISABLE_STATUSES:
-                # 審查中／暫緩：保留上一個 Resolved 版本，一個位元組都不動（#26915 驗收 15）
+                # 審查中／暫緩：保留上一個核可版本，一個位元組都不動（#26915 驗收 15）
                 result['reviewing'].append({'issue': i['id'], 'name': n, 'status': i['status']['name'],
                                             'local': vs(local[n]['version'])})
                 continue
@@ -400,9 +550,9 @@ def main():
         result['registry'] = {'ok': registry_err is None, 'error': registry_err,
                                'entries': len(registry_entries) if registry_entries else 0}
         if registry_entries is not None:
-            resolved_names = {n for n in (cf(i, 27) for i in resolved) if n}
+            approved_names = {n for n in (cf(i, 27) for i in approved) if n}
             reg_disabled, reg_malformed, reg_dev_skipped, reg_conflict = apply_registry_disable(
-                registry_entries, dry, resolved_names)
+                registry_entries, dry, approved_names)
             result['registry_disabled'] = reg_disabled
             result['registry_malformed'] = reg_malformed
             result['dev_skipped'] += reg_dev_skipped
@@ -433,6 +583,21 @@ def main():
         # ---- 本機非 47 集合的目錄（只列不動）----
         result['local_other'] = sorted(n for n in local if n not in names47)
 
+        # ---- git 留底（#27363）：本輪同步器實際動過的路徑，一顆 commit ----
+        if not dry and not report:
+            touched = [x['name'] for x in result['installed'] + result['updated'] + result['disabled'] + result['registry_disabled']]
+            if touched:
+                lines = ['nineder-skill 自動同步（同步器產生，非人工 commit）', '']
+                lines += [f'- 安裝 {x["name"]} {x["remote"]}' for x in result['installed']]
+                lines += [f'- 更新 {x["name"]} {x["local"]} → {x["remote"]}' for x in result['updated']]
+                lines += [f'- 停用 {x["name"]}（#{x["issue"]} {x["status"]}）' for x in result['disabled'] + result['registry_disabled']]
+                git_note(git_snapshot(sorted(set(touched)), '\n'.join(lines)))
+
+        # ---- redmine plugin 開機腳本版本（v1.10，#27248）：只在互動報告模式查，
+        # 不影響 --auto／--sync 背景同步的既有行為 ----
+        if report:
+            result['plugin'] = plugin_status()
+
         if not dry and not report:
             json.dump({'at': datetime.datetime.now().isoformat(timespec='seconds'), 'mode': mode,
                        'installed': [x['name'] for x in result['installed']], 'updated': [x['name'] for x in result['updated']],
@@ -454,7 +619,7 @@ def main():
         for x in result['registry_disabled']:
             say(f'nineder-skill：{x["name"]} 已停用（見 registry）')
         for x in result['registry_conflict']:
-            say(f'nineder-skill：{x["name"]} 在 registry 標記停用（#{x["issue"]}），但目前有 Resolved 票在用同一個名字，本次不下架——可能需要清理舊的 registry 項目')
+            say(f'nineder-skill：{x["name"]} 在 registry 標記停用（#{x["issue"]}），但目前有已核可的票在用同一個名字，本次不下架——可能需要清理舊的 registry 項目')
         for x in result['failed']:
             n = x['name'] or '#' + str(x['issue'])
             if x.get('state') == 'self_not_resolved':
