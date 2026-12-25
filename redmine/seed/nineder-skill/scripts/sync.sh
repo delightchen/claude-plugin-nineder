@@ -6,12 +6,12 @@
 #   sync.sh --auto            SessionStart hook 用：靜默；缺鑰匙／斷網 exit 0；有變動才印一行
 #   sync.sh --sync            cron 用：同 --auto
 #   sync.sh --report          互動用：印 JSON 給 /nineder-skill 渲染成健檢報告（不寫檔）
-#   sync.sh --install <票號>  安裝／更新任一專案的一支已核可（Resolved 或 Published）Skill（其他專案的一列一支指令就是它）
+#   sync.sh --install <票號>  安裝／更新任一專案的一支已核可（Published）Skill（其他專案的一列一支指令就是它）
 #   任何模式可加 --dry-run    只比對不寫任何檔
 #
 # 設計要點（全部有票面依據，改之前先讀 #26915）：
 #   * 鑰匙：環境變數 REDMINE_API_KEY → 鑰匙檔 ~/.claude/nineder/redmine_api_key → 都沒有＝缺鑰匙
-#   * 自動範圍：只有 AUTO_PROJECT_IDS（47 耐德集團工作區）的已核可（Resolved 或 Published）票自動裝／更新／下架
+#   * 自動範圍：只有 AUTO_PROJECT_IDS（47 耐德集團工作區）的已核可（Published）票自動裝／更新／下架
 #   * 砍光同名：先下載並驗證通過，才整目錄刪除 ~/.claude/skills/<名稱>/ 再解開；驗證失敗一個位元組都不動
 #   * 不砍：名稱不在 47 集合裡的目錄、plugin cache、目前 project 的 .claude/skills（同名影子只警告）
 #   * 下架：47 的票變成 Cancelled／Rejected → 搬到 ~/.claude/nineder/disabled/<名稱>.disabled-<日期>（不留在 skills/ 底下，
@@ -50,8 +50,8 @@ import datetime, glob, io, json, os, re, shutil, subprocess, sys, tarfile, tempf
 BASE = 'https://redmine.nineder.com'
 AUTO_PROJECT_IDS = {47}                 # 耐德集團工作區。要開放第二個專案改這裡（並改 #26915）
 SKILL_TRACKER_ID = 13
-# #29410 過渡期：兩個都算已核可；v1.16 移除 'Resolved'
-APPROVED_STATUSES = {'Resolved', 'Published'}
+# #29410：Skill 的核可狀態是 Published
+APPROVED_STATUSES = {'Published'}
 DISABLE_STATUSES = {'Cancelled', 'Rejected'}   # 只有這兩個狀態才下架；其餘非核可狀態一律保留舊版（#26915 驗收 5 與 15）
 HOME = os.path.expanduser('~')
 SKILLS = os.path.join(HOME, '.claude', 'skills')
